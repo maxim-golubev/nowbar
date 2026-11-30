@@ -1,10 +1,96 @@
 import Cocoa
+import Carbon.HIToolbox
 
 // Homebrew's location on Apple Silicon, then on Intel. Looked up each time it's needed, so
 // installing media-control while NowBar runs is picked up without a relaunch.
 func mediaControlPath() -> String? {
     ["/opt/homebrew/bin/media-control", "/usr/local/bin/media-control"]
         .first { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+// ---------------------------------------------------------------------------
+// Direct in-process AppleEvent bridge for Spotify (~0.5 ms Mach IPC vs ~140 ms
+// spawning Perl via media-control). Strictly guarded so it NEVER launches Spotify
+// if quit and NEVER touches Spotify unless Spotify is the active Now Playing app.
+// ---------------------------------------------------------------------------
+enum SpotifyBridge {
+    static let bundleID = "com.spotify.client"
+
+    static func fourCC(_ s: StaticString) -> FourCharCode {
+        s.withUTF8Buffer { b in
+            FourCharCode(b[0]) << 24 | FourCharCode(b[1]) << 16 | FourCharCode(b[2]) << 8 | FourCharCode(b[3])
+        }
+    }
+
+    static var isRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+    }
+
+    // Object specifier for a top-level application property (e.g. 'pPos' = player position).
+    static func propertySpecifier(_ prop: FourCharCode) -> NSAppleEventDescriptor? {
+        let rec = NSAppleEventDescriptor.record()
+        rec.setDescriptor(NSAppleEventDescriptor(typeCode: fourCC("prop")), forKeyword: AEKeyword(keyAEDesiredClass))
+        rec.setDescriptor(NSAppleEventDescriptor.null(), forKeyword: AEKeyword(keyAEContainer))
+        rec.setDescriptor(NSAppleEventDescriptor(enumCode: fourCC("prop")), forKeyword: AEKeyword(keyAEKeyForm))
+        rec.setDescriptor(NSAppleEventDescriptor(typeCode: prop), forKeyword: AEKeyword(keyAEKeyData))
+        return rec.coerce(toDescriptorType: DescType(typeObjectSpecifier))
+    }
+
+    private static func send(_ event: NSAppleEventDescriptor, timeout: TimeInterval = 0.8) -> NSAppleEventDescriptor? {
+        guard isRunning else { return nil }
+        guard let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: timeout) else {
+            return nil
+        }
+        if let err = reply.forKeyword(AEKeyword(keyErrorNumber))?.int32Value, err != 0 { return nil }
+        return reply
+    }
+
+    static func position() -> Double? {
+        guard isRunning else { return nil }
+        let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+        let ev = NSAppleEventDescriptor(eventClass: AEEventClass(kAECoreSuite),
+                                        eventID: AEEventID(kAEGetData),
+                                        targetDescriptor: target,
+                                        returnID: AEReturnID(kAutoGenerateReturnID),
+                                        transactionID: AETransactionID(kAnyTransactionID))
+        if let spec = propertySpecifier(fourCC("pPos")) {
+            ev.setDescriptor(spec, forKeyword: AEKeyword(keyDirectObject))
+            if let reply = send(ev),
+               let val = reply.forKeyword(AEKeyword(keyDirectObject))?
+                   .coerce(toDescriptorType: DescType(typeIEEE64BitFloatingPoint))?.doubleValue,
+               val.isFinite, val >= 0 {
+                return val
+            }
+        }
+        let script = "if application \"Spotify\" is running then tell application \"Spotify\" to return player position"
+        return Double(run("/usr/bin/osascript", ["-e", script], timeout: 1.5).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    @discardableResult
+    static func setPosition(_ seconds: Double) -> Bool {
+        guard isRunning, let spec = propertySpecifier(fourCC("pPos")) else { return false }
+        let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+        let ev = NSAppleEventDescriptor(eventClass: AEEventClass(kAECoreSuite),
+                                        eventID: AEEventID(kAESetData),
+                                        targetDescriptor: target,
+                                        returnID: AEReturnID(kAutoGenerateReturnID),
+                                        transactionID: AETransactionID(kAnyTransactionID))
+        ev.setDescriptor(spec, forKeyword: AEKeyword(keyDirectObject))
+        ev.setDescriptor(NSAppleEventDescriptor(double: seconds), forKeyword: AEKeyword(keyAEData))
+        return send(ev) != nil
+    }
+
+    @discardableResult
+    static func command(_ id: StaticString) -> Bool {
+        guard isRunning else { return false }
+        let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+        let ev = NSAppleEventDescriptor(eventClass: fourCC("spfy"),
+                                        eventID: fourCC(id),
+                                        targetDescriptor: target,
+                                        returnID: AEReturnID(kAutoGenerateReturnID),
+                                        transactionID: AETransactionID(kAnyTransactionID))
+        return send(ev) != nil
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -23,9 +109,12 @@ final class Engine {
     private(set) var np = NowPlaying()      // main thread
     private(set) var artwork: NSImage?      // main thread
     var available: Bool { mediaControlPath() != nil }
+    var sendCommands = true                 // false in unit tests so seek/play never touch live players
+    var clockProvider: ((_ bundleID: String, _ title: String) -> Double?)?   // injectable for unit tests
 
     private let q = DispatchQueue(label: "nowbar.engine")
     private let cmdQ = DispatchQueue(label: "nowbar.commands")   // serial: commands run in click order
+    private let syncQ = DispatchQueue(label: "nowbar.clocksync", qos: .userInitiated)
 
     // --- q-only state ---
     private var truth: [String: Any] = [:]     // what the stream last told us
@@ -34,10 +123,16 @@ final class Engine {
     private var buf = Data()
     private var trackKey = ""
     private var artKey = ""                    // track the current artwork belongs to
+    private var artAlbumKey = ""               // album the current artwork belongs to (kept across same-album diffs)
     private var art: NSImage?
     private var emptyGen = 0                   // cancels a pending deferred "nothing playing"
     private var bufGen = 0                     // which stream instance `buf` holds bytes from
     private var pendingEmpty = false           // an empty full state is being held back
+    private var lastResetCmd = Date.distantPast // when NowBar itself asked for prev / seek-to-start
+    private var pendingSeek: (target: Double, sentAt: Date, expiry: Date)?  // guards against pre-seek stream echoes
+    private var pendingPlay: (want: Bool, expiry: Date)?                    // guards against pre-toggle stream echoes
+    private var isStreaming = false            // true when connected to a live stream (false in tests)
+    private var syncInFlight = false           // coalesces overlapping real-clock queries
 
     // --- main-only state ---
     private var stream: Process?
@@ -57,6 +152,7 @@ final class Engine {
 
     func stop() {
         stopping = true
+        q.async { self.isStreaming = false }
         stream?.terminate()
     }
 
@@ -81,7 +177,8 @@ final class Engine {
         }
         streamStarted = Date()   // set before trying, so failed launches back off too
         do {
-            try p.run(); stream = p; vlog("stream started (pid \(p.processIdentifier))")
+            try p.run(); stream = p; q.async { self.isStreaming = true }
+            vlog("stream started (pid \(p.processIdentifier))")
         } catch {
             vlog("stream failed: \(error)"); streamEnded(-1)
         }
@@ -112,7 +209,18 @@ final class Engine {
         }
     }
 
-    private static let timeKeys = ["elapsedTimeMicros", "timestampEpochMicros", "elapsedTime", "timestamp"]
+    private static let elapsedKeys = ["elapsedTimeMicros", "elapsedTime"]
+    private static let stampKeys   = ["timestampEpochMicros", "timestamp"]
+    private static let timeKeys    = elapsedKeys + stampKeys
+
+    private static func hasElapsed(_ d: [String: Any]) -> Bool {
+        elapsedKeys.contains { (d[$0] as? NSNumber) != nil }
+    }
+    private static func hasStamp(_ d: [String: Any]) -> Bool {
+        if let us = (d["timestampEpochMicros"] as? NSNumber)?.doubleValue, us > 0 { return true }
+        if let iso = d["timestamp"] as? String, NowPlaying.parseISO(iso) != nil { return true }
+        return false
+    }
 
     private func ingest(_ line: Data) {
         guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
@@ -146,35 +254,120 @@ final class Engine {
     }
 
     private func apply(_ payload: [String: Any], isDiff: Bool) {
+        let now = Date()
         let before = NowPlaying(truth)
-        if !isDiff { truth.removeAll(); overlay.removeAll() }
+        let beforePos = before.liveElapsed(at: now)
+        let payloadHasElapsed = Self.hasElapsed(payload)
+        let payloadHasStamp   = Self.hasStamp(payload)
+        let hadPendingSeek    = isDiff && pendingSeek != nil
+
+        if !isDiff { truth.removeAll(); overlay.removeAll(); pendingSeek = nil; pendingPlay = nil }
         for (k, v) in payload where k != "artworkData" {
-            if v is NSNull { truth.removeValue(forKey: k) } else { truth[k] = v }
-            overlay.removeValue(forKey: k)            // the real value has arrived
+            if v is NSNull {
+                truth.removeValue(forKey: k)
+                if !Self.timeKeys.contains(k), k != "playing" { overlay.removeValue(forKey: k) }
+            } else {
+                truth[k] = v
+                if !Self.timeKeys.contains(k), k != "playing" { overlay.removeValue(forKey: k) }
+            }
         }
-        // Position and its timestamp only make sense together: a real one of either replaces
-        // the optimistic pair.
-        if Self.timeKeys.contains(where: { payload[$0] != nil }) {
+
+        var after = NowPlaying(truth)
+        let sameTrack = !before.isEmpty && after.trackKey == before.trackKey
+        if !sameTrack { pendingSeek = nil; pendingPlay = nil }
+
+        // While a play/pause toggle is in flight, ignore stale echoes carrying the old state;
+        // clear the overlay as soon as the expected state lands.
+        if let pp = pendingPlay {
+            if now >= pp.expiry {
+                pendingPlay = nil
+                if payload["playing"] != nil { overlay.removeValue(forKey: "playing") }
+            } else if let p = (payload["playing"] as? NSNumber)?.boolValue, p == pp.want {
+                pendingPlay = nil
+                overlay.removeValue(forKey: "playing")
+            }
+        } else if let v = payload["playing"], !(v is NSNull) {
+            overlay.removeValue(forKey: "playing")
+        }
+
+        // While a seek is in flight, an in-flight stream diff can still carry the OLD pre-seek
+        // position; wiping `overlay` on that echo would flash the bar back to the old spot.
+        // Only retire the optimistic seek once a stream update arrives near the sought position.
+        if let ps = pendingSeek {
+            if now >= ps.expiry {
+                pendingSeek = nil
+                if payloadHasElapsed || payloadHasStamp {
+                    for k in Self.timeKeys { overlay.removeValue(forKey: k) }
+                }
+            } else if payloadHasElapsed {
+                let playingNow = (overlay["playing"] as? NSNumber)?.boolValue ?? after.playing
+                let expected = ps.target + (playingNow ? now.timeIntervalSince(ps.sentAt) * after.rate : 0)
+                if abs(after.elapsed - expected) < 2.5 {
+                    pendingSeek = nil
+                    for k in Self.timeKeys { overlay.removeValue(forKey: k) }
+                }
+            }
+        } else if payloadHasElapsed || payloadHasStamp {
             for k in Self.timeKeys { overlay.removeValue(forKey: k) }
         }
 
-        // A bare {"playing":…} diff keeps the old elapsed/timestamp pair. Re-anchor it at the
-        // transition, otherwise resuming after a long pause would extrapolate from the
-        // pause-time timestamp and slam the progress bar to the end.
-        var after = NowPlaying(truth)
-        if isDiff, before.playing != after.playing, !Self.timeKeys.contains(where: { payload[$0] != nil }) {
-            anchor(&truth, at: before.liveElapsed())
+        if sameTrack {
+            let nearEnd = before.duration > 0 && beforePos >= before.duration - 5
+            let userReset = now.timeIntervalSince(lastResetCmd) < 3.0
+            // Chromium/CEF players (Spotify) push stale render-frame positions (0:00 or the last
+            // painted timestamp before occlusion, e.g. 4.5 s when the song is 30 s in) to
+            // MPNowPlayingInfoCenter when waking or re-rendering while audio plays on.
+            let spuriousJumpBack = before.playing && after.playing && beforePos >= 2.5 && !nearEnd
+                && !userReset && !hadPendingSeek && pendingSeek == nil && payloadHasElapsed
+                && (beforePos - after.elapsed) > 2.0
+
+            // A bare {"playing":…} diff, a diff that nulls out elapsedTime, or an unexpected
+            // mid-song backward jump keeps the live position anchored and verifies with the
+            // player's real audio clock.
+            if !Self.hasElapsed(truth) || (isDiff && before.playing != after.playing && !payloadHasElapsed) || spuriousJumpBack {
+                anchor(&truth, at: beforePos, now: now)
+                after = NowPlaying(truth)
+                if spuriousJumpBack {
+                    scheduleClockSync(for: after.trackKey, bundleID: after.bundleID, title: after.title,
+                                      delay: 0.08, forceSnap: true)
+                }
+            } else if payloadHasElapsed && !payloadHasStamp {
+                anchor(&truth, at: after.elapsed, now: now)
+                after = NowPlaying(truth)
+            }
+        } else if !after.isEmpty {
+            // New track or active-player switch (e.g. Firefox <-> Spotify): MPNowPlayingInfoCenter
+            // may carry a stale snapshot from when the player was backgrounded; verify against the
+            // real clock right away.
+            scheduleClockSync(for: after.trackKey, bundleID: after.bundleID, title: after.title,
+                              delay: 0.12, forceSnap: false)
+        }
+
+        // Any non-empty state still missing a valid timestamp gets anchored once here; otherwise
+        // every later NowPlaying(truth) reconstruction would float `stamp` to Date() and reset
+        // liveElapsed() back to `elapsed`.
+        if !after.isEmpty && !Self.hasStamp(truth) {
+            anchor(&truth, at: after.elapsed, now: now)
             after = NowPlaying(truth)
         }
 
         let key = after.trackKey
+        let albumID = after.album.isEmpty ? "" : [after.bundleID, after.artist, after.album].joined(separator: "\u{1F}")
         if let a = payload["artworkData"] {
             art = (a as? String).flatMap { Data(base64Encoded: $0) }.flatMap { NSImage(data: $0) }
-            artKey = key
+            artKey = art != nil ? key : ""
+            artAlbumKey = art != nil ? albumID : ""
+            if art == nil, !after.isEmpty {
+                q.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.artworkTimedOut(key) }
+            }
         } else if after.isEmpty {
-            art = nil; artKey = key
+            art = nil; artKey = key; artAlbumKey = ""
+        } else if isDiff, art != nil, !albumID.isEmpty, albumID == artAlbumKey {
+            // In `media-control stream`, consecutive tracks on the same album arrive as a diff
+            // without `artworkData` because the cover bytes did not change — keep the album art.
+            artKey = key
         } else if key != trackKey {
-            // New track without artwork yet: keep the previous cover briefly (the new one
+            // New track/album without artwork yet: keep the previous cover briefly (the new one
             // normally lands within ~30 ms) instead of flashing the placeholder.
             q.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.artworkTimedOut(key) }
         }
@@ -182,10 +375,76 @@ final class Engine {
         publish()
     }
 
-    private func anchor(_ s: inout [String: Any], at position: Double) {
+    private func anchor(_ s: inout [String: Any], at position: Double, now: Date = Date()) {
         s["elapsedTimeMicros"] = position * 1e6
-        s["timestampEpochMicros"] = Date().timeIntervalSince1970 * 1e6
+        s["timestampEpochMicros"] = now.timeIntervalSince1970 * 1e6
         s.removeValue(forKey: "elapsedTime"); s.removeValue(forKey: "timestamp")
+    }
+
+    // Syncs `truth` against the active player's real audio clock when NowBar opens (menu-bar
+    // click or Mission Control) and periodically while visible, eliminating any drift from
+    // stale MPNowPlayingInfoCenter updates.
+    func syncNow() {
+        q.async { [weak self] in
+            guard let self, !self.syncInFlight, !self.truth.isEmpty,
+                  self.pendingSeek == nil, self.pendingPlay == nil else { return }
+            guard self.clockProvider != nil || (self.isStreaming && self.sendCommands) else { return }
+            let cur = NowPlaying(self.truth)
+            guard !cur.isEmpty else { return }
+            self.syncInFlight = true
+            self.performClockQuery(expectedKey: cur.trackKey, bundleID: cur.bundleID,
+                                   title: cur.title, forceSnap: false)
+        }
+    }
+
+    private func scheduleClockSync(for key: String, bundleID: String, title: String,
+                                   delay: TimeInterval, forceSnap: Bool) {
+        guard clockProvider != nil || (isStreaming && sendCommands) else { return }
+        q.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.trackKey == key, !self.truth.isEmpty,
+                  self.pendingSeek == nil, self.pendingPlay == nil else { return }
+            if self.syncInFlight && !forceSnap { return }
+            self.syncInFlight = true
+            self.performClockQuery(expectedKey: key, bundleID: bundleID, title: title, forceSnap: forceSnap)
+        }
+    }
+
+    private func performClockQuery(expectedKey: String, bundleID: String, title: String, forceSnap: Bool) {
+        let provider = clockProvider
+        syncQ.async { [weak self] in
+            let realPos: Double?
+            if let provider {
+                realPos = provider(bundleID, title)
+            } else if bundleID == SpotifyBridge.bundleID {
+                realPos = SpotifyBridge.position()
+            } else if let exe = mediaControlPath(),
+                      let data = run(exe, ["get", "--now", "--micros", "--no-artwork"], timeout: 1.5).data(using: .utf8),
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      (obj["title"] as? String ?? title) == title {
+                if let us = (obj["elapsedTimeNowMicros"] as? NSNumber)?.doubleValue {
+                    realPos = us / 1e6
+                } else if let us = (obj["elapsedTimeMicros"] as? NSNumber)?.doubleValue {
+                    realPos = us / 1e6
+                } else {
+                    realPos = nil
+                }
+            } else {
+                realPos = nil
+            }
+            let measuredAt = Date()
+            self?.q.async {
+                guard let self else { return }
+                self.syncInFlight = false
+                guard let pos = realPos, pos.isFinite, pos >= 0,
+                      self.trackKey == expectedKey, !self.truth.isEmpty,
+                      self.pendingSeek == nil, self.pendingPlay == nil else { return }
+                let curPos = NowPlaying(self.truth).liveElapsed(at: measuredAt)
+                if forceSnap || abs(curPos - pos) > 0.30 {
+                    self.anchor(&self.truth, at: pos, now: measuredAt)
+                    self.publish()
+                }
+            }
+        }
     }
 
     private func current() -> NowPlaying {
@@ -204,17 +463,19 @@ final class Engine {
 
     private func artworkTimedOut(_ key: String) {
         guard trackKey == key, artKey != key else { return }
-        art = nil; artKey = key
+        art = nil; artKey = key; artAlbumKey = ""
         publish()
-        if NowPlaying(truth).bundleID == "com.spotify.client" { fetchSpotifyArtwork(for: key) }
+        if sendCommands, NowPlaying(truth).bundleID == SpotifyBridge.bundleID {
+            fetchSpotifyArtwork(for: key)
+        }
     }
 
     // Fallback when MediaRemote carries no artwork: Spotify exposes a cover URL via AppleScript.
     private func fetchSpotifyArtwork(for key: String) {
         DispatchQueue.global(qos: .utility).async {
-            // Guarded so it never relaunches a Spotify the user has just quit.
+            guard SpotifyBridge.isRunning else { return }
             let script = "if application \"Spotify\" is running then tell application \"Spotify\" to return artwork url of current track"
-            let url = run("/usr/bin/osascript", ["-e", script])
+            let url = run("/usr/bin/osascript", ["-e", script], timeout: 2.0)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard url.hasPrefix("http"), let u = URL(string: url) else { return }
             URLSession.shared.dataTask(with: u) { [weak self] data, _, _ in
@@ -243,24 +504,70 @@ final class Engine {
     }
 
     func setPlaying(_ play: Bool) {
-        optimistic { o, cur in o["playing"] = play; self.anchor(&o, at: cur.liveElapsed()) }
-        send([play ? "play" : "pause"])
+        optimistic { o, cur in
+            let now = Date()
+            self.pendingPlay = (want: play, expiry: now.addingTimeInterval(1.2))
+            o["playing"] = play
+            self.anchor(&o, at: cur.liveElapsed(at: now), now: now)
+            self.dispatchCommand(bundleID: cur.bundleID, fallback: [play ? "play" : "pause"]) {
+                play ? SpotifyBridge.command("Play") : SpotifyBridge.command("Paus")
+            }
+        }
     }
 
     func seek(_ seconds: Double) {
         let t = max(0, seconds)
-        optimistic { o, _ in self.anchor(&o, at: t) }
-        send(["seek", String(format: "%.2f", t)])
+        optimistic { o, cur in
+            let now = Date()
+            if t < 1.0 { self.lastResetCmd = now }
+            self.pendingSeek = (target: t, sentAt: now, expiry: now.addingTimeInterval(1.5))
+            self.anchor(&o, at: t, now: now)
+            self.dispatchCommand(bundleID: cur.bundleID, fallback: ["seek", String(format: "%.2f", t)]) {
+                SpotifyBridge.setPosition(t)
+            }
+        }
     }
 
-    // Tests: block until everything queued on the parsing queue has run.
-    func waitUntilIdle() { q.sync {} }
+    // Tests: block until everything queued on the parsing queue (and any test clock sync) has run.
+    func waitUntilIdle() {
+        q.sync {}
+        syncQ.sync {}
+        q.sync {}
+    }
 
-    func next()     { send(["next-track"]) }
-    func previous() { send(["previous-track"]) }
+    func next() {
+        q.async {
+            self.pendingSeek = nil
+            for k in Self.timeKeys { self.overlay.removeValue(forKey: k) }
+            let bid = self.current().bundleID
+            self.dispatchCommand(bundleID: bid, fallback: ["next-track"]) { SpotifyBridge.command("Next") }
+        }
+    }
 
-    private func send(_ args: [String]) {
-        guard let exe = mediaControlPath() else { return }
-        cmdQ.async { run(exe, args) }
+    func previous() {
+        q.async {
+            let now = Date()
+            self.lastResetCmd = now
+            self.pendingSeek = nil
+            let cur = self.current()
+            if !cur.isEmpty, cur.liveElapsed(at: now) > 3.0 {
+                if self.overlayExpiry <= now { self.overlay.removeAll() }
+                self.anchor(&self.overlay, at: 0, now: now)
+                self.overlayExpiry = now.addingTimeInterval(2)
+                self.publish()
+                self.q.asyncAfter(deadline: .now() + 2.05) { self.publish() }
+            } else {
+                for k in Self.timeKeys { self.overlay.removeValue(forKey: k) }
+            }
+            self.dispatchCommand(bundleID: cur.bundleID, fallback: ["previous-track"]) { SpotifyBridge.command("Prev") }
+        }
+    }
+
+    private func dispatchCommand(bundleID: String, fallback: [String], spotifyFastPath: @escaping () -> Bool) {
+        guard sendCommands else { return }
+        cmdQ.async {
+            if bundleID == SpotifyBridge.bundleID, spotifyFastPath() { return }
+            if let exe = mediaControlPath() { run(exe, fallback) }
+        }
     }
 }

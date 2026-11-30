@@ -38,8 +38,8 @@ Control closes.
   the swipe, and it is never left on screen after Mission Control has gone.
 - **Light:** under 0.5% of one core while idle, and about 30 MB of memory. Its keyboard
   and mouse taps run only while Mission Control is open.
-- **Built with:** Swift and AppKit, about 1,200 lines, no Xcode project. Core Graphics
-  event taps, the Accessibility API, and
+- **Built with:** Swift, AppKit and SwiftUI, about 2,100 lines, no Xcode project. Liquid
+  Glass on macOS 26+, Core Graphics event taps, the Accessibility API, Apple Events, and
   [media-control](https://github.com/ungive/media-control) for Now Playing.
 
 ## Engineering
@@ -56,7 +56,8 @@ five problems:
   runs after the pointer has been drawn: the pointer moves normally, and the Dock never
   sees it over the thumbnail behind the controller.
 - **Nothing says when Mission Control is open.** NowBar polls the window list every
-  0.2 s for the Dock's full-screen overlay windows, and needs two of them, because an
+  0.1 s for full-screen overlay windows owned by the Dock or WindowManager (macOS 26+
+  splits them across the two processes), and needs two of them, because an
   auto-hidden Dock sliding in, or Launchpad, makes one. The Dock does post an
   Accessibility notification when Mission Control opens, but it arrived about 270 ms
   after the window list had changed, so it isn't how NowBar notices the opening.
@@ -87,10 +88,11 @@ five problems:
   Mac went through it. Now the callback re-enables a tap only while Mission Control is
   open, and `--verbose` warns if a tap's state ever disagrees with Mission Control's.
 
-62 tests run without the app, a screen or media-control. They feed the stream parser
+99 tests run without the app, a screen or media-control. They feed the stream parser
 bytes split inside a character, several messages at once, and the tail of a stream that
-died, and check the position maths, the controller's click regions, the swipe rule and
-which keys count as closing Mission Control.
+died, and check the position maths, seek and clock-sync guards, same-album cover
+retention, Desktop Space membership repair, the controller's click regions, the swipe
+rule and which keys and buttons count as closing Mission Control.
 `--selftest` checks the real thing: it opens Mission Control, clicks the controller's
 play button through the event tap, confirms that playback changed, and puts it back.
 
@@ -99,8 +101,8 @@ play button through the event tap, confirms that playback changed, and puts it b
 - It needs media-control from Homebrew, and the Accessibility permission, for the event
   taps and the Dock's notifications.
 - Following the swipe relies on undocumented event fields and on private Dock
-  notifications, measured on macOS 15.8. On another version the swipe may not drive the
-  fade; the controller still appears and disappears with Mission Control.
+  notifications, measured on macOS 15.8 and 27.2. On another version the swipe may not
+  drive the fade; the controller still appears and disappears with Mission Control.
 - Whether a released swipe opens or closes Mission Control is predicted. When macOS
   decides otherwise, the controller corrects itself within about a third of a second.
 - The controller fades out with Mission Control on Escape, Return, the Mission Control
@@ -113,7 +115,7 @@ play button through the event tap, confirms that playback changed, and puts it b
 
 ## Install
 
-Requires an Apple Silicon Mac on macOS 13 or later (tested on macOS 15.8), and
+Requires an Apple Silicon Mac on macOS 13 or later (tested on macOS 15.8 and 27.2), and
 [Homebrew](https://brew.sh).
 
 1. Install media-control: `brew install media-control`
@@ -127,8 +129,9 @@ Requires an Apple Silicon Mac on macOS 13 or later (tested on macOS 15.8), and
    Accessibility**), then open NowBar again. Click the play icon in the menu bar to show
    the controller; right-click it for Launch at Login and Quit.
 
-When macOS has no cover for a Spotify track, NowBar asks Spotify for one, so macOS may ask
-once whether NowBar may control Spotify.
+When Spotify is the active player, NowBar talks to it directly over Apple Events for
+instant seeks, live position sync, and missing album covers, so macOS may ask once
+whether NowBar may control Spotify.
 
 ## Build from source
 

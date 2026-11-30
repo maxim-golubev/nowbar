@@ -11,8 +11,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="0.3.1"
-BUILD_NUMBER="4"
+VERSION="0.4.0"
+BUILD_NUMBER="5"
 DEST="/Applications/NowBar.app"
 STAGE="build/NowBar.app"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -48,7 +48,7 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHumanReadableCopyright</key><string>© 2026 Maxim Golubev. MIT License.</string>
-  <key>NSAppleEventsUsageDescription</key><string>NowBar asks Spotify for the cover image when macOS doesn't provide one.</string>
+  <key>NSAppleEventsUsageDescription</key><string>NowBar uses Apple Events to sync playback position, control Spotify directly, and fetch album artwork.</string>
 </dict>
 </plist>
 PLIST

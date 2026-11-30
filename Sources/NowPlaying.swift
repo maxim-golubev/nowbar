@@ -19,6 +19,14 @@ struct NowPlaying {
         return max(0, t)
     }
 
+    private static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoPlain = ISO8601DateFormatter()
+    static func parseISO(_ s: String) -> Date? { isoFrac.date(from: s) ?? isoPlain.date(from: s) }
+
     // Build from media-control's key/value state. Accepts both `--micros` keys and the
     // plain ones so a flat `get` dump parses the same way as the stream.
     init() {}
@@ -30,11 +38,12 @@ struct NowPlaying {
         bundleID = s["bundleIdentifier"] as? String ?? ""
         duration = num("durationMicros").map { $0 / 1e6 } ?? num("duration") ?? 0
         elapsed  = num("elapsedTimeMicros").map { $0 / 1e6 } ?? num("elapsedTime") ?? 0
-        rate     = num("playbackRate") ?? 1      // absent while paused
         playing  = (s["playing"] as? NSNumber)?.boolValue ?? false
-        if let us = num("timestampEpochMicros") {
+        let r    = num("playbackRate") ?? 1      // absent while paused
+        rate     = (playing && r <= 0) ? 1 : r   // Chromium/CEF briefly reports 0 while playing
+        if let us = num("timestampEpochMicros"), us > 0 {
             stamp = Date(timeIntervalSince1970: us / 1e6)
-        } else if let iso = s["timestamp"] as? String, let d = ISO8601DateFormatter().date(from: iso) {
+        } else if let iso = s["timestamp"] as? String, let d = Self.parseISO(iso) {
             stamp = d
         }
     }

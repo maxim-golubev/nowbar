@@ -17,15 +17,23 @@ extension Controller {
     }
 
     func present(_ show: Bool, over duration: TimeInterval) {
+        let wasPresented = presented
         presented = show
         fadeGen &+= 1
         let gen = fadeGen
-        if show, !panel.isVisible {
-            positionHUD(); view.needsDisplay = true
-            panel.alphaValue = 0
-            panel.orderFrontRegardless()
+        if show {
+            Spaces.ensureOnAll(panel)
+            positionHUD(); view.refreshLive()
+            if !wasPresented || !panel.isVisible {
+                lastClockSync = Date()
+                engine.syncNow()
+            }
+            if !panel.isVisible {
+                setAlphaNow(0)
+                panel.orderFrontRegardless()
+            }
         }
-        if !show { view.scrub = nil }
+        if !show { view.scrub = nil; view.pressed = .none; view.hovered = .none }
         let target: CGFloat = show ? 1 : 0
         guard duration > 0, panel.isVisible else {
             setAlphaNow(target)
@@ -59,19 +67,29 @@ extension Controller {
     func dockSwipe(phase: Int64, axis: Int64, progress: Double, velocity: Double) {
         switch phase {
         case 1:
-            // Only vertical swipes open and close Mission Control; one shown from the menu bar
-            // stays put.
-            guard axis == 2, !menuShowing else { return }
-            // Ask the window list directly: the poll may be up to 200 ms stale here.
+            // Only vertical swipes open and close Mission Control.
+            guard axis == 2 else { return }
+            // Ask the window list directly: the poll may be up to 100 ms stale here.
             let opening = !MissionControl.isActive()
+            if menuShowing {
+                if opening {
+                    menuShowing = false
+                    removeOutsideMonitor()
+                } else {
+                    return
+                }
+            }
             if !opening && !presented { return }   // closing an MC we were hidden in: nothing to fade
             swipe = Swipe(opening: opening)
             fadeGen &+= 1                          // the fingers rule now: no fade completion may act
             if opening {
                 hiddenBy = nil
                 presented = true
+                lastClockSync = Date()
+                engine.syncNow()
                 if !panel.isVisible {
-                    positionHUD(); view.needsDisplay = true
+                    Spaces.ensureOnAll(panel)
+                    positionHUD(); view.refreshLive()
                     setAlphaNow(0)
                     panel.orderFrontRegardless()
                 } else {
