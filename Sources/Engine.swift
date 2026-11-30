@@ -63,7 +63,10 @@ enum SpotifyBridge {
             }
         }
         let script = "if application \"Spotify\" is running then tell application \"Spotify\" to return player position"
-        return Double(run("/usr/bin/osascript", ["-e", script], timeout: 1.5).trimmingCharacters(in: .whitespacesAndNewlines))
+        let raw = run("/usr/bin/osascript", ["-e", script], timeout: 1.5)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        return Double(raw)
     }
 
     @discardableResult
@@ -132,7 +135,7 @@ final class Engine {
     private var pendingSeek: (target: Double, sentAt: Date, expiry: Date)?  // guards against pre-seek stream echoes
     private var pendingPlay: (want: Bool, expiry: Date)?                    // guards against pre-toggle stream echoes
     private var isStreaming = false            // true when connected to a live stream (false in tests)
-    private var syncInFlight = false           // coalesces overlapping real-clock queries
+    private var syncInFlightCount = 0          // coalesces overlapping real-clock queries
 
     // --- main-only state ---
     private var stream: Process?
@@ -187,6 +190,7 @@ final class Engine {
     // The stream should live forever; if it dies (brew upgrade, crash) bring it back with backoff.
     private func streamEnded(_ status: Int32) {
         stream = nil
+        q.async { [weak self] in self?.isStreaming = false }
         guard !stopping else { return }
         if Date().timeIntervalSince(streamStarted) > 30 { restartDelay = 1 }
         vlog("stream exited (\(status)); restarting in \(restartDelay)s")
@@ -302,7 +306,7 @@ final class Engine {
             } else if payloadHasElapsed {
                 let playingNow = (overlay["playing"] as? NSNumber)?.boolValue ?? after.playing
                 let expected = ps.target + (playingNow ? now.timeIntervalSince(ps.sentAt) * after.rate : 0)
-                if abs(after.elapsed - expected) < 2.5 {
+                if abs(after.liveElapsed(at: now) - expected) < 2.5 {
                     pendingSeek = nil
                     for k in Self.timeKeys { overlay.removeValue(forKey: k) }
                 }
@@ -386,12 +390,12 @@ final class Engine {
     // stale MPNowPlayingInfoCenter updates.
     func syncNow() {
         q.async { [weak self] in
-            guard let self, !self.syncInFlight, !self.truth.isEmpty,
+            guard let self, self.syncInFlightCount == 0, !self.truth.isEmpty,
                   self.pendingSeek == nil, self.pendingPlay == nil else { return }
             guard self.clockProvider != nil || (self.isStreaming && self.sendCommands) else { return }
             let cur = NowPlaying(self.truth)
             guard !cur.isEmpty else { return }
-            self.syncInFlight = true
+            self.syncInFlightCount += 1
             self.performClockQuery(expectedKey: cur.trackKey, bundleID: cur.bundleID,
                                    title: cur.title, forceSnap: false)
         }
@@ -403,8 +407,8 @@ final class Engine {
         q.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.trackKey == key, !self.truth.isEmpty,
                   self.pendingSeek == nil, self.pendingPlay == nil else { return }
-            if self.syncInFlight && !forceSnap { return }
-            self.syncInFlight = true
+            if self.syncInFlightCount > 0 && !forceSnap { return }
+            self.syncInFlightCount += 1
             self.performClockQuery(expectedKey: key, bundleID: bundleID, title: title, forceSnap: forceSnap)
         }
     }
@@ -434,7 +438,7 @@ final class Engine {
             let measuredAt = Date()
             self?.q.async {
                 guard let self else { return }
-                self.syncInFlight = false
+                self.syncInFlightCount = max(0, self.syncInFlightCount - 1)
                 guard let pos = realPos, pos.isFinite, pos >= 0,
                       self.trackKey == expectedKey, !self.truth.isEmpty,
                       self.pendingSeek == nil, self.pendingPlay == nil else { return }
@@ -472,7 +476,7 @@ final class Engine {
 
     // Fallback when MediaRemote carries no artwork: Spotify exposes a cover URL via AppleScript.
     private func fetchSpotifyArtwork(for key: String) {
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             guard SpotifyBridge.isRunning else { return }
             let script = "if application \"Spotify\" is running then tell application \"Spotify\" to return artwork url of current track"
             let url = run("/usr/bin/osascript", ["-e", script], timeout: 2.0)
@@ -482,7 +486,12 @@ final class Engine {
                 guard let self, let data, let img = NSImage(data: data) else { return }
                 self.q.async {
                     guard self.trackKey == key, self.art == nil else { return }
-                    self.art = img; self.publish()
+                    let cur = NowPlaying(self.truth)
+                    let albumID = cur.album.isEmpty ? "" : [cur.bundleID, cur.artist, cur.album].joined(separator: "\u{1F}")
+                    self.art = img
+                    self.artKey = key
+                    self.artAlbumKey = albumID
+                    self.publish()
                 }
             }.resume()
         }
@@ -492,14 +501,15 @@ final class Engine {
     // after the stream round-trip. Real stream values replace it key by key; if the command
     // had no effect, it lapses after 2 s and the HUD falls back to the truth.
     private func optimistic(_ mutate: @escaping (inout [String: Any], NowPlaying) -> Void) {
-        q.async {
+        q.async { [weak self] in
+            guard let self else { return }
             let cur = self.current()
             guard !cur.isEmpty else { return }
             if self.overlayExpiry <= Date() { self.overlay.removeAll() }
             mutate(&self.overlay, cur)
             self.overlayExpiry = Date().addingTimeInterval(2)
             self.publish()
-            self.q.asyncAfter(deadline: .now() + 2.05) { self.publish() }
+            self.q.asyncAfter(deadline: .now() + 2.05) { [weak self] in self?.publish() }
         }
     }
 
@@ -536,7 +546,8 @@ final class Engine {
     }
 
     func next() {
-        q.async {
+        q.async { [weak self] in
+            guard let self else { return }
             self.pendingSeek = nil
             for k in Self.timeKeys { self.overlay.removeValue(forKey: k) }
             let bid = self.current().bundleID
@@ -545,7 +556,8 @@ final class Engine {
     }
 
     func previous() {
-        q.async {
+        q.async { [weak self] in
+            guard let self else { return }
             let now = Date()
             self.lastResetCmd = now
             self.pendingSeek = nil
@@ -555,7 +567,7 @@ final class Engine {
                 self.anchor(&self.overlay, at: 0, now: now)
                 self.overlayExpiry = now.addingTimeInterval(2)
                 self.publish()
-                self.q.asyncAfter(deadline: .now() + 2.05) { self.publish() }
+                self.q.asyncAfter(deadline: .now() + 2.05) { [weak self] in self?.publish() }
             } else {
                 for k in Self.timeKeys { self.overlay.removeValue(forKey: k) }
             }

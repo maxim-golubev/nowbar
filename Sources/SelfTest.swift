@@ -15,7 +15,10 @@ func runSelfTest() {
     }
     DispatchQueue.global().async {
         usleep(1_200_000)
-        DispatchQueue.main.sync { c.menuShowing = true; c.positionHUD(); c.updateVisibility() }
+        DispatchQueue.main.sync {
+            c.setShowInMissionControl(true, persist: false)
+            c.menuShowing = true; c.positionHUD(); c.updateVisibility()
+        }
         usleep(400_000)
         let before = run(mc, ["get", "--no-artwork"])
         vlog("SELFTEST before: \(before.trimmingCharacters(in: .whitespacesAndNewlines))")

@@ -13,6 +13,10 @@ final class Controller: NSObject {
     let view: HUDView
 
     // visibility is driven by two independent reasons:
+    static let showInMissionControlKey = "showInMissionControl"
+    var showInMissionControl: Bool = UserDefaults.standard.object(forKey: Controller.showInMissionControlKey) as? Bool ?? true
+    enum ExposeMode { case unknown, missionControl, appExpose }
+    var exposeMode: ExposeMode = .unknown
     var mcShowing = false        // shown because Mission Control is open (hide when it closes)
     var menuShowing = false      // shown because the menu-bar icon was clicked (hide on click-outside)
     var visible: Bool { mcShowing || menuShowing }
@@ -45,7 +49,13 @@ final class Controller: NSObject {
     var presented = false
     var fadeGen = 0              // invalidates the completion of a superseded fade
     var swipe: Swipe?            // a vertical Mission Control trackpad swipe currently steering the HUD
-    struct Swipe { let opening: Bool; var progress = 0.0; var lastEvent = Date() }
+    struct Swipe {
+        let opening: Bool
+        var direction: Int = 0   // +1 = up, -1 = down, 0 = undecided
+        var active = false       // true once direction is validated and HUD presentation started
+        var progress = 0.0
+        var lastEvent = Date()
+    }
     enum Fade {
         static let mission: TimeInterval = 0.22   // matches Mission Control's own open/close animation
         static let menu: TimeInterval = 0.12
@@ -98,8 +108,8 @@ final class Controller: NSObject {
             self.updateStatusTitle(np)
         }
         engine.start()
-        requestAccessibility()
-        installTap()
+        if showInMissionControl { requestAccessibility() }
+        if AXIsProcessTrusted() { installTap() }
 
         let nc = NotificationCenter.default
         nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -189,6 +199,10 @@ final class Controller: NSObject {
                              action: #selector(toggleMenuPopover), keyEquivalent: ""))
         m.items.last?.target = self
         m.addItem(.separator())
+        let mcItem = NSMenuItem(title: "Show in Mission Control", action: #selector(toggleShowInMissionControl), keyEquivalent: "")
+        mcItem.target = self
+        mcItem.state = showInMissionControl ? .on : .off
+        m.addItem(mcItem)
         let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         login.target = self
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -198,6 +212,38 @@ final class Controller: NSObject {
         statusItem.menu = m
         statusItem.button?.performClick(nil)
         statusItem.menu = nil   // restore click-to-toggle for next time
+    }
+
+    @objc func toggleShowInMissionControl() {
+        setShowInMissionControl(!showInMissionControl)
+    }
+
+    func setShowInMissionControl(_ enabled: Bool, persist: Bool = true) {
+        showInMissionControl = enabled
+        if persist { UserDefaults.standard.set(enabled, forKey: Self.showInMissionControlKey) }
+        if enabled {
+            followDockRelaunch()
+            if eventTap == nil {
+                requestAccessibility()
+                if AXIsProcessTrusted() { installTap() }
+            } else if let gt = gestureTap {
+                CGEvent.tapEnable(tap: gt, enable: true)
+            }
+        } else {
+            if let gt = gestureTap { CGEvent.tapEnable(tap: gt, enable: false) }
+            swipe = nil
+            hiddenBy = nil
+            clickOrigin = nil
+            exposeMode = .unknown
+            mcShowing = false
+            if mcActive {
+                mcActive = false
+                setTaps(enabled: false)
+                view.hovered = .none
+                if hudOwnsPress { hudOwnsPress = false; view.pressed = .none; view.scrub = nil }
+            }
+            updateVisibility(fadeOut: Fade.menu)
+        }
     }
 
     @objc func toggleLaunchAtLogin() {
@@ -242,6 +288,10 @@ final class Controller: NSObject {
         return false
     }
 
+    static func shouldIgnoreOutsideClick(isRightClick: Bool, hasControl: Bool, inMenuBar: Bool) -> Bool {
+        (isRightClick || hasControl) && inMenuBar
+    }
+
     func installOutsideMonitor() {
         guard outsideMonitor == nil else { return }
         // Fires for clicks delivered to other apps (including macOS 27's out-of-process status
@@ -254,7 +304,9 @@ final class Controller: NSObject {
                 return
             }
             let inMenuBar = Self.isPointInMenuBar(mouse)
-            if ev.type == .rightMouseDown && inMenuBar { return }
+            if Self.shouldIgnoreOutsideClick(isRightClick: ev.type == .rightMouseDown,
+                                             hasControl: ev.modifierFlags.contains(.control),
+                                             inMenuBar: inMenuBar) { return }
             self.outsideDismissedFromMenuBarAt = inMenuBar ? Date() : .distantPast
             self.menuShowing = false
             self.removeOutsideMonitor()
@@ -338,46 +390,59 @@ final class Controller: NSObject {
     // handleTap), the swipe, and AXExposeExit. The click and hover taps run only while MC is open.
     func tick() {
         if eventTap == nil && AXIsProcessTrusted() { installTap() }
-        followDockRelaunch()
+        if showInMissionControl { followDockRelaunch() }
         if view.notice != nil, engine.available { view.notice = nil }
-        let nowMC = MissionControl.isActive()
-        if nowMC != mcActive {
-            mcActive = nowMC
-            setTaps(enabled: nowMC)               // click and hover taps run only during Mission Control
-            if nowMC, menuShowing {
-                // Hand ownership to Mission Control so closing MC (Esc, swipe, window click)
-                // cleanly dismisses the HUD instead of leaving a stale menu popover behind.
+        let rawMC = (showInMissionControl || menuShowing) ? MissionControl.isActive() : false
+        if showInMissionControl {
+            let nowMC = rawMC
+            if nowMC != mcActive {
+                mcActive = nowMC
+                setTaps(enabled: nowMC)               // click and hover taps run only during Mission Control
+                if nowMC, menuShowing {
+                    // Hand ownership to Mission Control so closing MC (Esc, swipe, window click)
+                    // cleanly dismisses the HUD instead of leaving a stale menu popover behind.
+                    menuShowing = false
+                    removeOutsideMonitor()
+                }
+                if !nowMC {
+                    hiddenBy = nil                    // reset once MC is fully gone
+                    clickOrigin = nil
+                    exposeMode = .unknown
+                    view.hovered = .none
+                    if hudOwnsPress { hudOwnsPress = false; view.pressed = .none; view.scrub = nil }
+                }
+            }
+            // Safety net: if we hid but MC is still open well past its close animation, the hide was
+            // wrong (a space switch, a misread swipe) — bring the HUD back.
+            if let cause = hiddenBy, nowMC, swipe?.active != true, Date().timeIntervalSince(hiddenAt) > cause.grace {
+                hiddenBy = nil
+            }
+            mcShowing = nowMC && hiddenBy == nil
+        } else {
+            if rawMC, menuShowing {
                 menuShowing = false
                 removeOutsideMonitor()
             }
-            if !nowMC {
-                hiddenBy = nil                    // reset once MC is fully gone
-                clickOrigin = nil
-                view.hovered = .none
-                if hudOwnsPress { hudOwnsPress = false; view.pressed = .none; view.scrub = nil }
-            }
+            mcShowing = false
         }
-        // Safety net: if we hid but MC is still open well past its close animation, the hide was
-        // wrong (a space switch, a misread swipe) — bring the HUD back.
-        if let cause = hiddenBy, nowMC, swipe == nil, Date().timeIntervalSince(hiddenAt) > cause.grace {
-            hiddenBy = nil
-        }
-        mcShowing = nowMC && hiddenBy == nil
         // A swipe whose end never arrived (a dropped event) must not keep the HUD half-faded.
         // Generous, because a finger resting mid-swipe sends nothing either.
         if let s = swipe, Date().timeIntervalSince(s.lastEvent) > 5 {
             vlog("swipe ended without an end event; settling")
             swipe = nil
-            present(visible, over: Fade.mission)
+            if s.active { present(visible, over: Fade.mission) }
         }
         updateVisibility()
         if VERBOSE {
             for (name, t) in [("click", eventTap), ("hover", moveTap)] {
                 if let t, CGEvent.tapIsEnabled(tap: t) != mcActive { vlog("WARN \(name) tap enabled=\(!mcActive) while mcActive=\(mcActive)") }
             }
+            if let gt = gestureTap, CGEvent.tapIsEnabled(tap: gt) != showInMissionControl {
+                vlog("WARN gesture tap enabled=\(!showInMissionControl) while showInMissionControl=\(showInMissionControl)")
+            }
         }
         if visible {
-            if engine.np.playing || view.scrub != nil { view.refreshLive() }
+            if view.np.playing || engine.np.playing || view.scrub != nil { view.refreshLive() }
             if engine.np.playing, view.scrub == nil, Date().timeIntervalSince(lastClockSync) >= 2.5 {
                 lastClockSync = Date()
                 engine.syncNow()

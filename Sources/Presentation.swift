@@ -11,7 +11,7 @@ extension Controller {
     // Default fades: appear with Mission Control's opening animation; vanish at once when the
     // poll finds MC already gone (any delay there is exactly the leftover-HUD flash).
     func updateVisibility(fadeIn: TimeInterval = Fade.mission, fadeOut: TimeInterval = 0) {
-        guard swipe == nil else { return }
+        guard swipe?.active != true else { return }
         let want = visible
         if want != presented { present(want, over: want ? fadeIn : fadeOut) }
     }
@@ -63,52 +63,92 @@ extension Controller {
     // Dock swipes arrive as CGS event type 30 with gesture type 23 (field 110). Field 132 is the
     // IOHID phase (1 began, 2 changed, 4 ended, 8 cancelled), 123 the axis (2 = vertical) and the
     // double in 124 the progress: 0→1 opening Mission Control, 0→-1 closing it (App Exposé mirrors
-    // the signs, so only the magnitude is used). 129 carries the release velocity.
+    // the signs, so direction=+1 means upward and direction=-1 means downward). 129 carries the
+    // release velocity.
+    //
+    // Wait for the first non-zero progress event before activating HUD tracking: macOS still emits
+    // downward Dock swipe events (negative progress) even when App Exposé trackpad gestures are
+    // disabled, and emits wrong-direction events when Mission Control or App Exposé is already open.
+    static func shouldTrackSwipe(opening: Bool, direction: Int,
+                                 missionControlGestureEnabled: Bool,
+                                 appExposeGestureEnabled: Bool,
+                                 exposeMode: ExposeMode) -> Bool {
+        guard direction != 0 else { return false }
+        if opening {
+            return direction > 0 ? missionControlGestureEnabled : appExposeGestureEnabled
+        }
+        switch exposeMode {
+        case .missionControl: return direction < 0
+        case .appExpose:      return direction > 0
+        case .unknown:        return true
+        }
+    }
+
     func dockSwipe(phase: Int64, axis: Int64, progress: Double, velocity: Double) {
+        guard showInMissionControl else {
+            if phase == 4 || phase == 8 { swipe = nil }
+            return
+        }
         switch phase {
         case 1:
-            // Only vertical swipes open and close Mission Control.
+            // Only vertical swipes open and close Mission Control / App Exposé.
             guard axis == 2 else { return }
             // Ask the window list directly: the poll may be up to 100 ms stale here.
             let opening = !MissionControl.isActive()
-            if menuShowing {
-                if opening {
-                    menuShowing = false
-                    removeOutsideMonitor()
-                } else {
-                    return
-                }
-            }
-            if !opening && !presented { return }   // closing an MC we were hidden in: nothing to fade
+            if !opening && (menuShowing || !presented) { return }
             swipe = Swipe(opening: opening)
-            fadeGen &+= 1                          // the fingers rule now: no fade completion may act
-            if opening {
-                hiddenBy = nil
-                presented = true
-                lastClockSync = Date()
-                engine.syncNow()
-                if !panel.isVisible {
-                    Spaces.ensureOnAll(panel)
-                    positionHUD(); view.refreshLive()
-                    setAlphaNow(0)
-                    panel.orderFrontRegardless()
-                } else {
-                    setAlphaNow(panel.alphaValue)  // stop a fade in flight where it is
-                }
-            } else {
-                setAlphaNow(panel.alphaValue)
-            }
         case 2:
             guard var s = swipe else { return }
-            s.progress = progress; s.lastEvent = Date(); swipe = s
-            let p = CGFloat(min(1, abs(progress)))
+            s.lastEvent = Date()
+            if !s.active {
+                guard abs(progress) > 0.001 else { swipe = s; return }
+                let dir = progress > 0 ? 1 : -1
+                guard Self.shouldTrackSwipe(opening: s.opening,
+                                            direction: dir,
+                                            missionControlGestureEnabled: MissionControl.missionControlGestureEnabled,
+                                            appExposeGestureEnabled: MissionControl.appExposeGestureEnabled,
+                                            exposeMode: exposeMode) else {
+                    swipe = nil
+                    return
+                }
+                s.direction = dir
+                s.active = true
+                fadeGen &+= 1                          // the fingers rule now: no fade completion may act
+                if s.opening {
+                    if menuShowing {
+                        menuShowing = false
+                        removeOutsideMonitor()
+                    }
+                    hiddenBy = nil
+                    presented = true
+                    lastClockSync = Date()
+                    engine.syncNow()
+                    if !panel.isVisible {
+                        Spaces.ensureOnAll(panel)
+                        positionHUD(); view.refreshLive()
+                        setAlphaNow(0)
+                        panel.orderFrontRegardless()
+                    } else {
+                        setAlphaNow(panel.alphaValue)  // stop a fade in flight where it is
+                    }
+                } else {
+                    setAlphaNow(panel.alphaValue)
+                }
+            }
+            s.progress = progress
+            swipe = s
+            let p = CGFloat(max(0, min(1, progress * Double(s.direction))))
             panel.alphaValue = s.opening ? p : 1 - p
         case 4, 8:
             // Settled whatever the axis or menu state now: a swipe must never be left unfinished.
             guard let s = swipe else { return }
             swipe = nil
-            let commits = phase == 4 && Self.swipeCommits(progress: s.progress, velocity: velocity)
+            guard s.active else { return }
+            let commits = phase == 4 && Self.swipeCommits(progress: s.progress, velocity: velocity, direction: s.direction)
             vlog("swipe \(s.opening ? "open" : "close") ended p=\(String(format: "%.2f", s.progress)) v=\(String(format: "%.2f", velocity)) -> \(commits ? "commit" : "cancel")")
+            if s.opening && commits {
+                exposeMode = s.direction > 0 ? .missionControl : .appExpose
+            }
             // The outcome is a prediction; AXExposeShowAllWindows / AXExposeExit (and, last, the
             // poll) correct it within a few hundred ms if macOS decided otherwise.
             let showAfter = s.opening == commits
@@ -120,11 +160,12 @@ extension Controller {
 
     // Pure decision: does releasing a swipe here finish the transition? Moving on in the swipe's
     // direction commits, flicking back cancels, and a release at rest goes to the nearer end.
-    static func swipeCommits(progress: Double, velocity: Double) -> Bool {
-        let along = velocity * (progress >= 0 ? 1 : -1)
+    static func swipeCommits(progress: Double, velocity: Double, direction: Int? = nil) -> Bool {
+        let dir = Double(direction ?? (progress >= 0 ? 1 : -1))
+        let along = velocity * dir
         if along > 0.1 { return true }
         if along < -0.1 { return false }
-        return abs(progress) >= 0.5
+        return (progress * dir) >= 0.5
     }
 
     // Dock accessibility notifications. AXExposeShowAllWindows arrives once Mission Control has
@@ -132,14 +173,17 @@ extension Controller {
     // caused (it may arrive after an Esc pressed during the opening animation). AXExposeExit
     // lands a few ms before the Dock's overlay windows are torn down, so hiding here (not on the
     // next poll) is what keeps the HUD from lingering alone at full opacity.
-    func exposeShown() {
-        guard swipe == nil, hiddenBy == .prediction, MissionControl.isActive() else { return }
+    func exposeShown(mode: ExposeMode) {
+        guard showInMissionControl, MissionControl.isActive() else { return }
+        exposeMode = mode
+        guard swipe?.active != true, hiddenBy == .prediction else { return }
         hiddenBy = nil
         mcShowing = true
         updateVisibility()
     }
     func exposeExited() {
-        guard swipe == nil else { return }
+        exposeMode = .unknown
+        guard swipe?.active != true else { return }
         if mcShowing { hide(because: .exposeExit) }
         if !visible && panel.isVisible { present(false, over: 0) }
     }
@@ -154,8 +198,9 @@ extension Controller {
         var obs: AXObserver?
         let cb: AXObserverCallback = { _, _, note, _ in
             switch note as String {
-            case "AXExposeShowAllWindows", "AXExposeShowFrontWindows": Controller.shared.exposeShown()
-            case "AXExposeExit": Controller.shared.exposeExited()
+            case "AXExposeShowAllWindows":   Controller.shared.exposeShown(mode: .missionControl)
+            case "AXExposeShowFrontWindows": Controller.shared.exposeShown(mode: .appExpose)
+            case "AXExposeExit":             Controller.shared.exposeExited()
             default: break
             }
         }

@@ -58,7 +58,7 @@ extension Controller {
                                       callback: gestureTapCallback, userInfo: nil) {
             gestureTap = gt
             CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, gt, 0), .commonModes)
-            CGEvent.tapEnable(tap: gt, enable: true)
+            CGEvent.tapEnable(tap: gt, enable: showInMissionControl)
             vlog("gesture tap installed")
         } else { vlog("gesture tap NOT created") }
         installDockObserver()
@@ -214,8 +214,8 @@ let moveTapCallback: CGEventTapCallBack = { _, type, event, _ in
 // ignored). Listen-only; never alters the event.
 let gestureTapCallback: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        // This tap is never disabled on purpose, so turning it back on can't fight us.
-        if let t = Controller.shared.gestureTap { CGEvent.tapEnable(tap: t, enable: true) }
+        let c = Controller.shared
+        if c.showInMissionControl, let t = c.gestureTap { CGEvent.tapEnable(tap: t, enable: true) }
         return Unmanaged.passUnretained(event)
     }
     func int(_ f: UInt32) -> Int64 { event.getIntegerValueField(CGEventField(rawValue: f)!) }

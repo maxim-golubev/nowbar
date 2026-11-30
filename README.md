@@ -83,7 +83,7 @@ into five areas:
   68 mouse events in a probe). NowBar re-enables taps only while Mission Control is open,
   and `--verbose` audits tap state against Mission Control.
 
-99 headless tests exercise chunked UTF-8 stream parsing, elapsed-time and seek guards,
+120 headless tests exercise chunked UTF-8 stream parsing, elapsed-time and seek guards,
 same-album art retention, Space membership repair, layout hit-testing, swipe prediction,
 and close triggers without a screen or `media-control`. `--selftest` verifies the live
 loop end-to-end by opening Mission Control, clicking play/pause through the HID tap,
@@ -114,7 +114,8 @@ Requires an Apple Silicon Mac on macOS 13+ and [Homebrew](https://brew.sh).
 3. Open it. Because the app is developer-signed without Apple notarization, approve the
    first launch in **System Settings → Privacy & Security → Open Anyway**.
 4. Grant **Accessibility** when prompted, then relaunch NowBar. Left-click the menu-bar
-   icon to toggle the controller; right-click for **Launch at Login** and **Quit**.
+   icon to toggle the controller; right-click for **Show in Mission Control**,
+   **Launch at Login**, and **Quit**.
    (When Spotify is active, macOS will ask once for permission to control Spotify.)
 
 ## Build from source
@@ -122,7 +123,7 @@ Requires an Apple Silicon Mac on macOS 13+ and [Homebrew](https://brew.sh).
 Requires Xcode Command Line Tools (`swiftc`, no `.xcodeproj`):
 
 ```sh
-./test.sh                  # run the 99 unit tests
+./test.sh                  # run the 120 unit tests
 ./build.sh                 # build, install to /Applications/NowBar.app, relaunch
 ./build.sh --no-install    # build into build/NowBar.app only
 ./build.sh --release       # package build/release/NowBar-<version>.zip + SHA-256

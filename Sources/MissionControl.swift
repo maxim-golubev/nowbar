@@ -22,6 +22,7 @@ enum MissionControl {
         var count = 0
         for case let w as NSDictionary in list {
             guard let owner = (w[kCGWindowOwnerPID] as? NSNumber)?.int32Value,
+                  owner > 0,
                   owner == dockPID || owner == wmPID,
                   ((w[kCGWindowLayer] as? NSNumber)?.intValue ?? -1) >= 0,
                   let bd = w[kCGWindowBounds] as? NSDictionary,
@@ -33,4 +34,17 @@ enum MissionControl {
         }
         return false
     }
+
+    // Read Dock gesture preferences directly from CFPreferences so live System Settings changes
+    // are reflected immediately (missing keys fall back to macOS's defaults: Mission Control on,
+    // App Exposé off).
+    static func dockBoolPref(_ key: String, default fallback: Bool) -> Bool {
+        guard let val = CFPreferencesCopyAppValue(key as CFString, "com.apple.dock" as CFString) else {
+            return fallback
+        }
+        return (val as? NSNumber)?.boolValue ?? fallback
+    }
+
+    static var missionControlGestureEnabled: Bool { dockBoolPref("showMissionControlGestureEnabled", default: true) }
+    static var appExposeGestureEnabled: Bool { dockBoolPref("showAppExposeGestureEnabled", default: false) }
 }

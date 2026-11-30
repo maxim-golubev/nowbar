@@ -162,6 +162,13 @@ do {
     push("{\"type\":\"data\",\"diff\":true,\"payload\":{\"elapsedTimeMicros\":45500000,\"timestampEpochMicros\":\(nowMicros())}}"); settle()
     check(near(e.np.liveElapsed(), 120, 0.5), "stale pre-seek echo at 45.5s does not flash bar backward (\(e.np.liveElapsed()))")
 
+    // A post-seek stream update whose timestamp is slightly in the past resolves against liveElapsed(at: now), not raw elapsed.
+    e.seek(100); e.waitUntilIdle(); settle()
+    push("{\"type\":\"data\",\"diff\":true,\"payload\":{\"elapsedTimeMicros\":99000000,\"timestampEpochMicros\":\(nowMicros(minus: 1.0))}}"); settle()
+    check(near(e.np.liveElapsed(), 100.0, 0.5), "post-seek update with 1s-old timestamp matches liveElapsed (\(e.np.liveElapsed()))")
+    push("{\"type\":\"data\",\"diff\":true,\"payload\":{\"elapsedTimeMicros\":99500000,\"timestampEpochMicros\":\(nowMicros())}}"); settle()
+    check(near(e.np.liveElapsed(), 99.5, 0.5), "subsequent stream update reflects confirmed truth (\(e.np.liveElapsed()))")
+
     // Mid-song non-zero stale NPIC jump (e.g. 30s -> 4.5s from an occluded Chromium frame)
     // stays anchored at 30s and confirms against the player's real clock.
     var mockClock: Double? = 30.2
@@ -219,6 +226,14 @@ do {
           "normal status click when closed opens the HUD")
     check(Controller.nextMenuShowing(currentlyShowing: true, outsideDismissedAgo: 0.01) == false,
           "status click while open closes the HUD")
+    check(Controller.shouldIgnoreOutsideClick(isRightClick: true, hasControl: false, inMenuBar: true),
+          "right-click in menu bar keeps menu popover logic intact")
+    check(Controller.shouldIgnoreOutsideClick(isRightClick: false, hasControl: true, inMenuBar: true),
+          "Control-left-click in menu bar does not dismiss popover prematurely")
+    check(!Controller.shouldIgnoreOutsideClick(isRightClick: false, hasControl: false, inMenuBar: true),
+          "plain left-click in menu bar still dismisses popover")
+    check(!Controller.shouldIgnoreOutsideClick(isRightClick: true, hasControl: true, inMenuBar: false),
+          "right/Control-click outside menu bar dismisses popover")
 
     let hv = HUDView(frame: NSRect(x: 0, y: 0, width: Layout.W, height: Layout.H))
     hv.layoutSubtreeIfNeeded()
@@ -264,13 +279,45 @@ check(!Controller.closesMissionControl(keyCode: 18, flags: .maskControl), "Ctrl-
 check(Controller.closesMissionControl(button: 2), "the middle button may close it (mouse utilities)")
 check(!Controller.closesMissionControl(button: 3) && !Controller.closesMissionControl(button: 4), "back/forward don't")
 
-// ---- Swipe release rule ----
+// ---- Swipe release rule & direction filtering ----
 check(Controller.swipeCommits(progress: 0.43, velocity: 1.09), "flick on while opening commits")
 check(Controller.swipeCommits(progress: -0.80, velocity: -1.02), "flick on while closing commits")
 check(!Controller.swipeCommits(progress: 0.60, velocity: -0.8), "flick back cancels an open")
 check(!Controller.swipeCommits(progress: -0.70, velocity: 0.9), "flick back cancels a close")
 check(Controller.swipeCommits(progress: 0.55, velocity: 0), "released at rest past halfway commits")
 check(!Controller.swipeCommits(progress: 0.30, velocity: 0.05), "released at rest before halfway cancels")
+check(!Controller.swipeCommits(progress: -0.05, velocity: -0.8, direction: 1),
+      "opening upward then pulling back past zero cancels instead of committing")
+check(Controller.swipeCommits(progress: -0.60, velocity: -0.9, direction: -1),
+      "opening downward commits")
+check(!Controller.swipeCommits(progress: 0.05, velocity: 0.8, direction: -1),
+      "opening downward then pulling back past zero cancels")
+check(Controller.swipeCommits(progress: -0.55, velocity: 0, direction: -1),
+      "downward swipe released past halfway commits")
+check(!Controller.swipeCommits(progress: -0.30, velocity: 0, direction: -1),
+      "downward swipe released before halfway cancels")
+
+check(Controller.shouldTrackSwipe(opening: true, direction: 1, missionControlGestureEnabled: true, appExposeGestureEnabled: false, exposeMode: .unknown),
+      "opening upward tracks when Mission Control gesture is enabled")
+check(!Controller.shouldTrackSwipe(opening: true, direction: 1, missionControlGestureEnabled: false, appExposeGestureEnabled: true, exposeMode: .unknown),
+      "opening upward ignored when Mission Control gesture is disabled")
+check(!Controller.shouldTrackSwipe(opening: true, direction: -1, missionControlGestureEnabled: true, appExposeGestureEnabled: false, exposeMode: .unknown),
+      "opening downward ignored when App Expose gesture is disabled")
+check(Controller.shouldTrackSwipe(opening: true, direction: -1, missionControlGestureEnabled: true, appExposeGestureEnabled: true, exposeMode: .unknown),
+      "opening downward tracks when App Expose gesture is enabled")
+check(Controller.shouldTrackSwipe(opening: false, direction: -1, missionControlGestureEnabled: true, appExposeGestureEnabled: true, exposeMode: .missionControl),
+      "closing Mission Control tracks downward swipe")
+check(!Controller.shouldTrackSwipe(opening: false, direction: 1, missionControlGestureEnabled: true, appExposeGestureEnabled: true, exposeMode: .missionControl),
+      "upward swipe while Mission Control is open is ignored")
+check(Controller.shouldTrackSwipe(opening: false, direction: 1, missionControlGestureEnabled: true, appExposeGestureEnabled: true, exposeMode: .appExpose),
+      "closing App Expose tracks upward swipe")
+check(!Controller.shouldTrackSwipe(opening: false, direction: -1, missionControlGestureEnabled: true, appExposeGestureEnabled: true, exposeMode: .appExpose),
+      "downward swipe while App Expose is open is ignored")
+check(Controller.shouldTrackSwipe(opening: false, direction: -1, missionControlGestureEnabled: true, appExposeGestureEnabled: true, exposeMode: .unknown)
+      && Controller.shouldTrackSwipe(opening: false, direction: 1, missionControlGestureEnabled: true, appExposeGestureEnabled: true, exposeMode: .unknown),
+      "closing in unknown exposeMode accepts either direction")
+check(!Controller.shouldTrackSwipe(opening: true, direction: 0, missionControlGestureEnabled: true, appExposeGestureEnabled: true, exposeMode: .unknown),
+      "undecided swipe direction is never tracked")
 
 // ---- Spaces: telling a pinned HUD from a healthy one ----
 check(Spaces.missing(membership: [], desktops: [1, 3, 5]) == [], "no Spaces listed is a healthy sticky window")
