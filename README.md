@@ -16,151 +16,128 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.gif">
-    <img alt="The top-right corner of a Mac screen. Mission Control opens and the NowBar controller fades in with it, showing a cover, a title, playback buttons and a seek bar; the pointer pauses the track, then skips to the next one, all while Mission Control is open; Mission Control closes and NowBar fades out with it" src="docs/images/hero-light.gif" width="668">
+    <img alt="The top-right corner of a Mac screen. Mission Control opens and NowBar's Liquid Glass controller fades in with it, refracting the window behind it; the pointer pauses the track, skips to the next one, and seeks along the bar while Mission Control stays open, then Mission Control closes and NowBar fades out" src="docs/images/hero-light.gif" width="668">
   </picture>
 </p>
 
-Click the play icon in the menu bar and a small controller appears in the top-right
-corner of the screen you're on: the cover, the title and artist, previous, play/pause and
-next, and a seek bar, for whatever the Mac is playing: Spotify, Music, a browser tab, a
-podcast app. Open Mission Control and it comes along. It fades in with your swipe, its
-buttons work while the window thumbnails are on screen, and it fades out as Mission
-Control closes.
+Click the icon in the menu bar to toggle a small controller in the top-right corner of the
+screen you're on: cover art, title and artist, previous, play/pause, next, and a seek bar
+for whatever the Mac is playing: Music, Spotify, a browser tab, a podcast app. Open
+Mission Control and it comes along, fading in with your swipe, handling clicks and scrubs
+while window thumbnails are on screen, and fading out as Mission Control closes.
 
-- **Any player:** NowBar reads the system's Now Playing information, so it follows
-  whichever app macOS considers playing. A pause from AirPods, the keyboard or the app
-  itself shows up on the controller: a change made by another process reached NowBar in
-  138 ms (median of 12, on an M3 Pro).
-- **Inside Mission Control:** clicks on the controller are handled and swallowed, so
-  Mission Control never selects the window behind it, and hovering over it doesn't
-  highlight the thumbnail underneath.
-- **Moves with your fingers:** during a trackpad swipe the controller's opacity follows
-  the swipe, and it is never left on screen after Mission Control has gone.
-- **Light:** under 0.5% of one core while idle, and about 30 MB of memory. Its keyboard
-  and mouse taps run only while Mission Control is open.
-- **Built with:** Swift, AppKit and SwiftUI, about 2,100 lines, no Xcode project. Liquid
-  Glass on macOS 26+, Core Graphics event taps, the Accessibility API, Apple Events, and
-  [media-control](https://github.com/ungive/media-control) for Now Playing.
+- **Any player:** reads macOS's system Now Playing feed, so pauses and skips from AirPods,
+  media keys, or the player itself show up in ~138 ms (median on an M3 Pro). When Spotify
+  is active, NowBar also speaks to it directly in-process over Apple Events (~0.5 ms) for
+  instant seeks and live audio-clock sync.
+- **Optical Liquid Glass:** uses native SwiftUI Liquid Glass on macOS 26+, refracting the
+  wallpaper and thumbnails behind the card, with interactive glass transport droplets and
+  a capsule lens on the seek bar (`NSVisualEffectView` fallback on macOS 13–15).
+- **Inside Mission Control:** clicks and scrubs on the controller are handled and
+  swallowed so Mission Control never selects the window behind it, and hovering over it
+  never highlights the thumbnail underneath.
+- **Moves with your swipe:** trackpad gesture progress drives opacity live, so the
+  controller tracks your fingers and never lingers on the desktop after Mission Control
+  closes.
+- **Light:** under 0.5% of one core while idle and ~30 MB of memory, with event taps
+  active only while Mission Control is open. About 2,100 lines of Swift, AppKit, and
+  SwiftUI, no Xcode project.
 
 ## Engineering
 
-Mission Control isn't meant to have anything on top of it. Most of the work went into
-five problems:
+Mission Control isn't meant to host interactive UI on top of it. Most of the work went
+into five areas:
 
-- **Clicks inside Mission Control go to the Dock.** A panel at window level 25 is drawn
-  above Mission Control's overlays (levels 20 and 18), but the Dock takes the clicks: in a
-  probe, a synthetic click on such a panel during Mission Control reached a HID event tap
-  and never reached the panel. NowBar enables a HID-level tap only while Mission Control
-  is open, hit-tests clicks against its own layout, acts on them and swallows them. Hover
-  events over the controller are moved to the screen's edge at a session-level tap, which
-  runs after the pointer has been drawn: the pointer moves normally, and the Dock never
-  sees it over the thumbnail behind the controller.
-- **Nothing says when Mission Control is open.** NowBar polls the window list every
-  0.1 s for full-screen overlay windows owned by the Dock or WindowManager (macOS 26+
-  splits them across the two processes), and needs two of them, because an
-  auto-hidden Dock sliding in, or Launchpad, makes one. The Dock does post an
-  Accessibility notification when Mission Control opens, but it arrived about 270 ms
-  after the window list had changed, so it isn't how NowBar notices the opening.
-- **The controller must leave with Mission Control.** During a slow swipe the Dock draws
-  its transition above everything, and when Mission Control finished closing, the
-  controller was left alone on the desktop at full opacity until the next poll: for
-  190 ms in a recorded close. Trackpad swipes reach a listen-only tap as Dock control
-  events that carry the gesture's phase and progress, so the controller's opacity follows
-  the progress, and on release it finishes the fade in 0.22 s in the direction the
-  release velocity predicts. The Dock's `AXExposeExit` notification, which arrives a few
-  milliseconds before its windows are removed, takes off anything still showing, and
-  `AXExposeShowAllWindows` brings the controller back if the prediction was wrong.
-- **Now Playing is locked down.** Since macOS 15.4, the private MediaRemote framework
-  refuses apps without Apple's entitlement. media-control gets around this by loading
-  its adapter into the system's own Perl, which macOS still lets in, and streams changes
-  as JSON. Four details of that stream mattered. A cover arrives about 30 ms after its
-  track, as a message of its own, so the previous cover stays up for up to a second
-  instead of a placeholder flashing. A message that only says playback resumed carries
-  the position from when it paused, so the position is re-anchored at the change;
-  otherwise, resuming after an hour sent the bar to the end. Spotify gives a track a new
-  identifier on every play, pause and seek, so tracks are told apart by app, title,
-  artist and album. And every new stream starts with an empty state, so an empty state
-  waits 250 ms before the controller says nothing is playing.
-- **A tap that is off has to stay off.** Turning an event tap off sends a "tap disabled"
-  event to the tap's own callback, and the usual handler for it, turning the tap back on,
-  re-arms it at once: a probe counted 68 mouse events at a tap that was supposed to be
-  off. An earlier NowBar had that handler, so every keystroke and mouse movement on the
-  Mac went through it. Now the callback re-enables a tap only while Mission Control is
-  open, and `--verbose` warns if a tap's state ever disagrees with Mission Control's.
+- **Intercepting input without waking thumbnails.** A panel at window level 25 draws above
+  Mission Control's overlays, but the Dock still steals clicks. NowBar enables a HID-level
+  event tap only while Mission Control is open, hit-tests clicks and drags against its own
+  layout, acts on them, and swallows them. A session-level tap relocates pointer-move
+  events over the controller to the edge of `visibleFrame` *after* the cursor has been
+  drawn, so the pointer moves normally while the Dock never highlights the thumbnail
+  behind it.
+- **Tracking Mission Control and swipes.** macOS offers no public Mission Control state
+  API, and Dock Accessibility notifications lag window changes by ~270 ms. NowBar polls
+  `CGWindowList` every 0.1 s for two full-screen overlay windows across `Dock` and
+  `WindowManager` (macOS 26+ splits them across levels 20 and 19). Trackpad swipes arrive
+  at a listen-only tap as Dock control events carrying phase and progress, driving opacity
+  live and finishing the fade in 0.22 s along release velocity, backed by `AXExposeExit`
+  and `AXExposeShowAllWindows`.
+- **Surviving macOS 26+ window management.** Leaving Mission Control on macOS 26+ can
+  sweep sticky windows onto a single Space; NowBar checks and repairs its SkyLight Space
+  membership (`Spaces.swift`) so the panel stays available everywhere. And because macOS
+  27 hosts menu-bar items out-of-process inside `ControlCenter`, global outside-click
+  dismissal arrives over FrontBoard a few milliseconds before `statusClicked`; NowBar
+  reconciles the two so clicking the menu-bar icon cleanly closes an open panel instead of
+  re-opening it.
+- **Now Playing lockdown and clock drift.** Since macOS 15.4 blocked unentitled apps from
+  `MediaRemote.framework`, [media-control](https://github.com/ungive/media-control) loads
+  its adapter through `/usr/bin/perl` and streams JSON diffs. NowBar smooths over the
+  quirks of that stream: keeping previous art up for 1 s (and retaining covers across
+  same-album track transitions) while new art arrives ~30 ms later, re-anchoring elapsed
+  time on resume, keying tracks by `(app, title, artist, album)` because Spotify rotates
+  IDs on every play/pause/seek, debouncing empty states for 250 ms, and ignoring spurious
+  mid-song backward position jumps from occluded Chromium frames while syncing against
+  Spotify's real audio clock.
+- **Keeping disabled taps off.** Disabling a `CGEventTap` sends a "tap disabled" event to
+  its own callback; unconditionally re-enabling there immediately re-arms the tap (leaking
+  68 mouse events in a probe). NowBar re-enables taps only while Mission Control is open,
+  and `--verbose` audits tap state against Mission Control.
 
-99 tests run without the app, a screen or media-control. They feed the stream parser
-bytes split inside a character, several messages at once, and the tail of a stream that
-died, and check the position maths, seek and clock-sync guards, same-album cover
-retention, Desktop Space membership repair, the controller's click regions, the swipe
-rule and which keys and buttons count as closing Mission Control.
-`--selftest` checks the real thing: it opens Mission Control, clicks the controller's
-play button through the event tap, confirms that playback changed, and puts it back.
+99 headless tests exercise chunked UTF-8 stream parsing, elapsed-time and seek guards,
+same-album art retention, Space membership repair, layout hit-testing, swipe prediction,
+and close triggers without a screen or `media-control`. `--selftest` verifies the live
+loop end-to-end by opening Mission Control, clicking play/pause through the HID tap,
+confirming playback toggled, and restoring it.
 
 ## Limits
 
-- It needs media-control from Homebrew, and the Accessibility permission, for the event
-  taps and the Dock's notifications.
-- Following the swipe relies on undocumented event fields and on private Dock
-  notifications, measured on macOS 15.8 and 27.2. On another version the swipe may not
-  drive the fade; the controller still appears and disappears with Mission Control.
-- Whether a released swipe opens or closes Mission Control is predicted. When macOS
-  decides otherwise, the controller corrects itself within about a third of a second.
-- The controller fades out with Mission Control on Escape, Return, the Mission Control
-  key, Ctrl-↑ and Ctrl-↓, and on a click outside it that isn't a drag, a desktop in the
-  spaces bar included. A close it doesn't see coming, through another shortcut or a hot
-  corner, still takes it off screen, at the end of Mission Control's animation instead
-  of with it. If a click didn't close Mission Control after all, the controller comes
-  back: after 0.6 s for a click in the spaces bar, 1.5 s elsewhere.
-- There is one controller, on the display that has the pointer when it appears.
+- Requires `media-control` from Homebrew and **Accessibility** permission for event taps
+  and Dock notifications.
+- Live swipe tracking relies on undocumented gesture fields and private Dock notifications
+  (verified on macOS 15.8 through 27.2); if a future release changes them, the controller
+  still opens and closes with Mission Control at animation boundaries, and mispredicted
+  swipe releases self-correct within ~0.3 s.
+- Pre-fades on Escape, Return, Mission Control key, Ctrl-↑/↓, and non-drag clicks outside
+  the controller (recovering after 0.6 s on the Spaces bar or 1.5 s elsewhere if Mission
+  Control stayed open). Unobserved closes such as hot corners dismiss at the end of the
+  animation.
+- Shows one controller, on whichever display holds the pointer when it opens.
 
 ## Install
 
-Requires an Apple Silicon Mac on macOS 13 or later (tested on macOS 15.8 and 27.2), and
-[Homebrew](https://brew.sh).
+Requires an Apple Silicon Mac on macOS 13+ and [Homebrew](https://brew.sh).
 
-1. Install media-control: `brew install media-control`
+1. Install `media-control`: `brew install media-control`
 2. Download `NowBar-<version>.zip` from
-   [Releases](https://github.com/maxim-golubev/nowbar/releases/latest), unzip it, and
-   move `NowBar.app` to Applications.
-3. Open it. The app is signed with the project's own certificate but not notarized by
-   Apple, so macOS blocks the first launch: open **System Settings → Privacy & Security**
-   and choose **Open Anyway**.
-4. Allow Accessibility when macOS asks (**System Settings → Privacy & Security →
-   Accessibility**), then open NowBar again. Click the play icon in the menu bar to show
-   the controller; right-click it for Launch at Login and Quit.
-
-When Spotify is the active player, NowBar talks to it directly over Apple Events for
-instant seeks, live position sync, and missing album covers, so macOS may ask once
-whether NowBar may control Spotify.
+   [Releases](https://github.com/maxim-golubev/nowbar/releases/latest), unzip, and move
+   `NowBar.app` to `/Applications`.
+3. Open it. Because the app is developer-signed without Apple notarization, approve the
+   first launch in **System Settings → Privacy & Security → Open Anyway**.
+4. Grant **Accessibility** when prompted, then relaunch NowBar. Left-click the menu-bar
+   icon to toggle the controller; right-click for **Launch at Login** and **Quit**.
+   (When Spotify is active, macOS will ask once for permission to control Spotify.)
 
 ## Build from source
 
-Requires the Xcode command line tools. There is no Xcode project: `build.sh` compiles
-`Sources/` with `swiftc` and assembles the app.
+Requires Xcode Command Line Tools (`swiftc`, no `.xcodeproj`):
 
 ```sh
-./test.sh                  # the tests, a few seconds
+./test.sh                  # run the 99 unit tests
 ./build.sh                 # build, install to /Applications/NowBar.app, relaunch
-./build.sh --no-install    # build only, into build/NowBar.app
-./build.sh --release       # build/release/NowBar-<version>.zip and its SHA-256
+./build.sh --no-install    # build into build/NowBar.app only
+./build.sh --release       # package build/release/NowBar-<version>.zip + SHA-256
 ```
 
-`build.sh` signs with a code-signing certificate named `NowBar Dev` when the keychain has
-one, so the Accessibility permission survives rebuilds; without it the app is signed ad
-hoc, and Accessibility has to be allowed again after each build. To make one, open Keychain
-Access, choose **Certificate Assistant → Create a Certificate**, name it `NowBar Dev` and
-pick **Code Signing**.
-
-Quit NowBar first, then run the installed copy with `--verbose` to log its state, taps
-and swipes, or with `--selftest` for the Mission Control check above (it pauses or plays
-for a moment and puts playback back). `Tools/make_icon.swift` draws the icon and
-`docs/images/main.swift` draws the animation above; `probes/` holds the experiments
-behind the engineering notes.
+`build.sh` signs with a `NowBar Dev` certificate from Keychain if present so Accessibility
+permission persists across rebuilds (create one via **Keychain Access → Certificate
+Assistant → Create a Certificate → Code Signing**); otherwise it falls back to ad-hoc
+signing. Run the binary directly with `--verbose` or `--selftest`. `Tools/make_icon.swift`
+and `docs/images/main.swift` generate the app icon and hero GIFs; `probes/` contains the
+experiments behind the engineering notes.
 
 ## Credits
 
-Now Playing comes from [media-control](https://github.com/ungive/media-control) by
-Jonas van den Berg (BSD 3-Clause), which NowBar runs as a separate program and does not
-include.
+Now Playing integration uses [media-control](https://github.com/ungive/media-control) by
+Jonas van den Berg (BSD 3-Clause), invoked as an external binary and not bundled.
 
 MIT licensed.
