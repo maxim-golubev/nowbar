@@ -44,6 +44,8 @@ final class Controller: NSObject {
     func hide(because cause: HideCause) { hiddenBy = cause; hiddenAt = Date(); mcShowing = false }
     var outsideMonitor: Any?     // global click monitor for popover-style dismissal
     var outsideDismissedFromMenuBarAt = Date.distantPast   // guards macOS 27 out-of-process status-bar click toggle
+    var outsideDismissedAtPoint: NSPoint?
+    var menuPending = false
 
     // presentation: `presented` is the intent; the panel may still be fading toward it
     var presented = false
@@ -187,17 +189,34 @@ final class Controller: NSObject {
     @objc func statusClicked(_ sender: NSStatusBarButton) {
         let e = NSApp.currentEvent
         if e?.type == .rightMouseDown || e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true {
-            showMenu()
+            scheduleShowMenu()
         } else {
             toggleMenuPopover()
         }
     }
 
+    // Defer opening the modal NSMenu until `.default` run-loop mode so
+    // NSStatusBarButtonCell.trackMouse: finishes receiving mouseUp first.
+    // Running a modal menu loop synchronously (or via DispatchQueue.main.async,
+    // which also drains in `.eventTracking` mode) steals mouseUp from trackMouse:,
+    // leaving the button tracking loop stuck and swallowing the next click.
+    func scheduleShowMenu() {
+        guard !menuPending else { return }
+        menuPending = true
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            guard let self, self.menuPending else { return }
+            self.menuPending = false
+            self.showMenu()
+        }
+    }
+
     func showMenu() {
         let m = NSMenu()
-        m.addItem(NSMenuItem(title: menuShowing ? "Hide controller" : "Show controller",
-                             action: #selector(toggleMenuPopover), keyEquivalent: ""))
-        m.items.last?.target = self
+        let toggleItem = NSMenuItem(title: menuShowing ? "Hide controller" : "Show controller",
+                                    action: menuShowing ? #selector(hideMenuPopover) : #selector(showMenuPopover),
+                                    keyEquivalent: "")
+        toggleItem.target = self
+        m.addItem(toggleItem)
         m.addItem(.separator())
         let mcItem = NSMenuItem(title: "Show in Mission Control", action: #selector(toggleShowInMissionControl), keyEquivalent: "")
         mcItem.target = self
@@ -212,6 +231,8 @@ final class Controller: NSObject {
         statusItem.menu = m
         statusItem.button?.performClick(nil)
         statusItem.menu = nil   // restore click-to-toggle for next time
+        outsideDismissedFromMenuBarAt = .distantPast
+        outsideDismissedAtPoint = nil
     }
 
     @objc func toggleShowInMissionControl() {
@@ -266,16 +287,37 @@ final class Controller: NSObject {
     // arrives over XPC. Consuming `outsideDismissedFromMenuBarAt` prevents re-opening it.
     // Pure toggle decision: returns the new `menuShowing` state, or `nil` when `outsideMonitor`
     // already dismissed the popover for this exact menu-bar click a few ms earlier.
-    static func nextMenuShowing(currentlyShowing: Bool, outsideDismissedAgo: TimeInterval) -> Bool? {
+    static func nextMenuShowing(currentlyShowing: Bool, outsideDismissedAgo: TimeInterval,
+                                dismissDistance: CGFloat = 0) -> Bool? {
         if currentlyShowing { return false }
-        if outsideDismissedAgo < 0.35 { return nil }
+        if outsideDismissedAgo < 0.35 && dismissDistance < 32 { return nil }
         return true
+    }
+
+    @objc func showMenuPopover() {
+        outsideDismissedFromMenuBarAt = .distantPast
+        outsideDismissedAtPoint = nil
+        guard !menuShowing else { return }
+        menuShowing = true
+        installOutsideMonitor()
+        updateVisibility(fadeIn: Fade.menu, fadeOut: Fade.menu)
+    }
+
+    @objc func hideMenuPopover() {
+        outsideDismissedFromMenuBarAt = .distantPast
+        outsideDismissedAtPoint = nil
+        guard menuShowing else { return }
+        menuShowing = false
+        removeOutsideMonitor()
+        updateVisibility(fadeIn: Fade.menu, fadeOut: Fade.menu)
     }
 
     @objc func toggleMenuPopover() {
         let ago = Date().timeIntervalSince(outsideDismissedFromMenuBarAt)
+        let dist = outsideDismissedAtPoint.map { hypot(NSEvent.mouseLocation.x - $0.x, NSEvent.mouseLocation.y - $0.y) } ?? 0
         outsideDismissedFromMenuBarAt = .distantPast
-        guard let want = Self.nextMenuShowing(currentlyShowing: menuShowing, outsideDismissedAgo: ago) else { return }
+        outsideDismissedAtPoint = nil
+        guard let want = Self.nextMenuShowing(currentlyShowing: menuShowing, outsideDismissedAgo: ago, dismissDistance: dist) else { return }
         menuShowing = want
         if want { installOutsideMonitor() } else { removeOutsideMonitor() }
         updateVisibility(fadeIn: Fade.menu, fadeOut: Fade.menu)   // positions on the active monitor when it becomes visible
@@ -308,6 +350,7 @@ final class Controller: NSObject {
                                              hasControl: ev.modifierFlags.contains(.control),
                                              inMenuBar: inMenuBar) { return }
             self.outsideDismissedFromMenuBarAt = inMenuBar ? Date() : .distantPast
+            self.outsideDismissedAtPoint = inMenuBar ? mouse : nil
             self.menuShowing = false
             self.removeOutsideMonitor()
             self.updateVisibility(fadeOut: Fade.menu)

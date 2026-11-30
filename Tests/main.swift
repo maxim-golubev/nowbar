@@ -222,6 +222,10 @@ do {
 
     check(Controller.nextMenuShowing(currentlyShowing: false, outsideDismissedAgo: 0.02) == nil,
           "status click right after macOS 27 outsideMonitor menu-bar dismiss stays closed")
+    check(Controller.nextMenuShowing(currentlyShowing: false, outsideDismissedAgo: 0.02, dismissDistance: 2) == nil,
+          "same-icon menu-bar dismiss within 32pt stays closed")
+    check(Controller.nextMenuShowing(currentlyShowing: false, outsideDismissedAgo: 0.02, dismissDistance: 120) == true,
+          "dismissing via another menu-bar icon then clicking NowBar opens on first click")
     check(Controller.nextMenuShowing(currentlyShowing: false, outsideDismissedAgo: 10.0) == true,
           "normal status click when closed opens the HUD")
     check(Controller.nextMenuShowing(currentlyShowing: true, outsideDismissedAgo: 0.01) == false,

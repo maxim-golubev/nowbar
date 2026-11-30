@@ -11,8 +11,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="0.4.1"
-BUILD_NUMBER="6"
+VERSION="0.4.2"
+BUILD_NUMBER="7"
 DEST="/Applications/NowBar.app"
 STAGE="build/NowBar.app"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
